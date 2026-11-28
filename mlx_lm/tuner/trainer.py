@@ -100,7 +100,7 @@ def loss_mask(lengths, num_targets):
     if lengths.dtype == mx.bool_:
         return lengths
     steps = mx.arange(1, num_targets + 1)
-    return mx.logical_and(steps >= lengths[:, 0:1], steps <= lengths[:, 1:])
+    return mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
 
 
 def loss_weights(mask, first_token_weight=1.0):

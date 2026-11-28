@@ -449,7 +449,7 @@ class TestMaskedTraining(unittest.TestCase):
 
     def test_first_token_weight_lands_on_the_completions_first_token(self):
         weights = loss_weights(loss_mask(mx.array([[2, 5]]), 8), 10.0)
-        self.assertEqual(weights[0].tolist(), [0, 10, 1, 1, 1, 0, 0, 0])
+        self.assertEqual(weights[0].tolist(), [0, 10, 1, 1, 0, 0, 0, 0])
 
     def test_weighted_loss_is_the_weighted_mean_and_chunking_keeps_it(self):
         model = tiny_llama()
@@ -500,12 +500,37 @@ class TestMaskedTraining(unittest.TestCase):
             self.assertAlmostEqual(by_batch[1], by_batch[4], places=5, msg=weight)
             self.assertAlmostEqual(by_batch[2], by_batch[4], places=5, msg=weight)
 
-    def test_default_path_counts_one_position_past_the_end(self):
-        # Records upstream behavior rather than fixing it: with an offset of 0
-        # and a length of 3, the mask covers target positions 1, 2 and 3, and
-        # position 3 is padding, past the sequence's last token.
-        mask = loss_mask(mx.array([[0, 3]]), 32)
-        self.assertEqual(mask.sum().item(), 3)
+    def test_offset_loss_excludes_padding_targets(self):
+        model = tiny_llama(lora=False)
+        tokens = [1, 2, 3, 4]
+        unpadded = next(iterate_batches([(tokens, 2)], 1, len(tokens)))
+        padded_offset = next(iterate_batches([(tokens, 2)], 1, 32))
+        padded_span = next(iterate_batches([(tokens, [(2, 4)])], 1, 32))
+        self.assertGreater(padded_offset[0].shape[1], len(tokens))
+
+        expected_loss, _ = default_loss(model, *unpadded)
+        for name, (batch, lengths) in (
+            ("unpadded", unpadded),
+            ("offset", padded_offset),
+            ("span", padded_span),
+        ):
+            with self.subTest(name=name):
+                targets = batch[:, 1:]
+                mask = loss_mask(lengths, targets.shape[1]).tolist()[0]
+                self.assertEqual(
+                    [
+                        token
+                        for token, selected in zip(targets.tolist()[0], mask)
+                        if selected
+                    ],
+                    [3, 4],
+                )
+                for loss, count in (
+                    default_loss(model, batch, lengths),
+                    chunked_loss(model, batch, lengths, chunk_size=3),
+                ):
+                    self.assertEqual(count.item(), 2)
+                    self.assertAlmostEqual(loss.item(), expected_loss.item(), places=5)
 
 
 class Processed(list):
