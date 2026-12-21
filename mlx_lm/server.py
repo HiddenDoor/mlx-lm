@@ -912,6 +912,9 @@ class ResponseGenerator:
                         prefill_batch_size=self.cli_args.prompt_concurrency,
                         prefill_step_size=self.cli_args.prefill_step_size,
                         stream=generation_stream,
+                        decode_steps_per_prefill=getattr(
+                            self.cli_args, "decode_steps_per_prefill", 1
+                        ),
                     )
                     unprocessed_requests.append((rqueue, request, args))
                     continue
@@ -2027,6 +2030,13 @@ def main():
         type=int,
         default=2048,
         help="Step size for prefill processing (default: 2048)",
+    )
+    parser.add_argument(
+        "--decode-steps-per-prefill",
+        type=int,
+        default=1,
+        help="Decoding steps for the replies being generated per prefill step "
+        "of a waiting prompt (default: 1)",
     )
     parser.add_argument(
         "--prompt-cache-size",

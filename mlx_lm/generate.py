@@ -1616,9 +1616,18 @@ class BatchGenerator:
         prefill_step_size: int = 2048,
         max_kv_size: Optional[int] = None,
         stream=None,
+        decode_steps_per_prefill: int = 1,
     ):
+        if decode_steps_per_prefill < 1:
+            raise ValueError("decode_steps_per_prefill must be at least 1")
         self.model = model
         self.max_tokens = max_tokens
+        # How many decoding steps the sequences already generating get for each
+        # prefill step of a waiting prompt. 1 alternates them, as before. More
+        # lets running replies keep writing while a long prompt is read, at the
+        # cost of reading it more slowly.
+        self.decode_steps_per_prefill = decode_steps_per_prefill
+        self._decode_steps_since_prefill = 0
         self.sampler = sampler or greedy_sampler
         self.logits_processors = logits_processors or []
         self.uid_count = 0
@@ -1880,6 +1889,18 @@ class BatchGenerator:
         # Exit early because we already have our hands full with decoding
         if len(self._generation_batch) >= self.completion_batch_size:
             return prompt_responses, generation_responses
+
+        # Give the generating sequences more decoding steps before the next
+        # prefill step, when there is prompt work waiting.
+        if (
+            self.decode_steps_per_prefill > 1
+            and len(self._generation_batch) > 0
+            and (self._currently_processing or self._unprocessed_sequences)
+        ):
+            self._decode_steps_since_prefill += 1
+            if self._decode_steps_since_prefill < self.decode_steps_per_prefill:
+                return prompt_responses, generation_responses
+        self._decode_steps_since_prefill = 0
 
         # Check if we have sequences and add them to the prompt batch
         n = min(

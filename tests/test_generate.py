@@ -312,6 +312,63 @@ class TestGenerate(unittest.TestCase):
                 self.assertTrue(mx.allclose(blp, lp))
                 break
 
+    def _tokens_per_prefill_step(self, decode_steps_per_prefill):
+        """Run a short prompt, then insert a long one while the first is
+        generating, and count the first prompt's tokens between consecutive
+        prefill steps of the second."""
+        short = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": "Count to fifty."}],
+            tokenize=True,
+            add_generation_prompt=True,
+        )
+        long = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": "Tell me a story. " * 20}],
+            tokenize=True,
+            add_generation_prompt=True,
+        )
+        # No stop tokens, so the first reply is still generating when the
+        # second prompt has been read.
+        gen = BatchGenerator(
+            self.model,
+            max_tokens=200,
+            prefill_batch_size=1,
+            prefill_step_size=8,
+            decode_steps_per_prefill=decode_steps_per_prefill,
+        )
+        (first,) = gen.insert([short])
+        tokens = []
+        while not tokens:
+            _, generated = gen.next()
+            tokens += [r.token for r in generated if r.uid == first]
+        (second,) = gen.insert([long])
+        counts = [0]
+        reading = True
+        while reading:
+            prompt_responses, generated = gen.next()
+            tokens += [r.token for r in generated if r.uid == first]
+            counts[-1] += sum(r.uid == first for r in generated)
+            for r in prompt_responses:
+                if r.uid == second:
+                    counts.append(0)
+                    reading = not r.end_of_prompt
+        return counts[1:-1], tokens
+
+    def test_batch_decode_steps_per_prefill(self):
+        default_counts, default_tokens = self._tokens_per_prefill_step(1)
+        counts, tokens = self._tokens_per_prefill_step(4)
+        # By default the generating prompt writes one token per prefill step
+        # of the waiting one; with the option, four.
+        self.assertTrue(len(default_counts) > 3)
+        self.assertEqual(set(default_counts), {1})
+        self.assertEqual(set(counts), {4})
+        # Scheduling changes when tokens come, not which.
+        shared = min(len(default_tokens), len(tokens))
+        self.assertEqual(default_tokens[:shared], tokens[:shared])
+
+    def test_batch_decode_steps_per_prefill_must_be_positive(self):
+        with self.assertRaises(ValueError):
+            BatchGenerator(self.model, decode_steps_per_prefill=0)
+
     def test_batch_unique_max_toks(self):
         prompts = [
             "Write a story about Einstein",
