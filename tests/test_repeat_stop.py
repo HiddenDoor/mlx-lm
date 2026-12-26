@@ -65,6 +65,9 @@ class TestRepeatStop(unittest.TestCase):
         start = self.copies(copy, 3) + late
         self.assertEqual(cut(start + late + self.copies(copy, 2))[1], len(start))
 
+    def test_a_closing_marker_without_a_call_is_not_a_call(self):
+        self.assertEqual(cut([CLOSE] * 200), (SPAN + TIMES - 1, 1))
+
     def test_a_reply_that_starts_inside_a_call_from_the_prompt(self):
         prompt = [*self.call(3), *self.some(5), OPEN, *self.some(4)]
         self.assertEqual(cut(self.copies(self.some(SPAN)), prompt)[1], 0)

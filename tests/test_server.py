@@ -27,6 +27,7 @@ from mlx_lm.server import (
     _apply_repeat_stop,
     _apply_stop_words,
     _cut_reply,
+    _make_repeat_stop,
     _make_sampler,
 )
 from mlx_lm.tool_parsers import json_tools, pythonic
@@ -270,6 +271,35 @@ class TestCutReply(unittest.TestCase):
         self.assertEqual((finish_reason, keep), ("stop", SPAN))
         self.assertEqual(len(logs.output), 1)
         self.assertIn(f"{SPAN * TIMES} tokens written, {SPAN} kept", logs.output[0])
+
+
+class TestMakeRepeatStop(unittest.TestCase):
+    OPEN, CLOSE, EOS = 1, 2, 3
+
+    def make(self, prompt, start="<tool_call>", end="</tool_call>"):
+        tokenizer = SimpleNamespace(
+            has_tool_calling=True,
+            tool_call_start=start,
+            tool_call_end=end,
+            tool_call_start_tokens=(self.OPEN,),
+            tool_call_end_tokens=(self.CLOSE,),
+            eos_token_ids={self.EOS},
+        )
+        args = SimpleNamespace(stop_repeated_text=True)
+        return _make_repeat_stop(args, tokenizer, prompt)
+
+    def test_an_unclosed_call_in_an_earlier_turn_is_not_the_replys(self):
+        rule = self.make([self.OPEN, 7, 8, self.EOS, 9])
+        kept = [rule.add(t) for t in list(range(10, 10 + SPAN)) * TIMES]
+        self.assertEqual(kept[-1], SPAN)
+        # A call opened in the reply's own turn is.
+        rule = self.make([self.EOS, 9, self.OPEN, 7])
+        kept = [rule.add(t) for t in list(range(10, 10 + SPAN)) * TIMES]
+        self.assertEqual(kept[-1], 0)
+
+    def test_other_tool_call_formats_are_left_alone(self):
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(self.make([], "[TOOL_CALLS]", ""))
 
 
 class TestHandleCompletion(unittest.TestCase):
@@ -586,6 +616,16 @@ class TestStopRepeatedText(unittest.TestCase):
                 self.assertEqual(choice["text"], "again")
                 self.assertEqual(found["usage"]["completion_tokens"], 1)
                 self.assertEqual(len(choice["logprobs"]["content"]), 1)
+
+    def test_the_last_token_before_the_limit_counts(self):
+        limit = SPAN + TIMES - 1  # the fifth copy is complete at this token
+        for extra in ({}, {"seed": 1}):
+            with self.subTest(**extra):
+                found = requests.post(
+                    self.url, json=self.body(**{**extra, "max_tokens": limit})
+                ).json()
+                self.assertEqual(found["choices"][0]["finish_reason"], "stop")
+                self.assertEqual(found["usage"]["completion_tokens"], 1)
 
     def test_a_streamed_reply_never_sends_the_copies(self):
         response = requests.post(self.url, json=self.body(stream=True), stream=True)

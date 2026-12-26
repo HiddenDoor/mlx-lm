@@ -77,8 +77,21 @@ def _apply_stop_words(
 def _make_repeat_stop(cli_args, tokenizer, prompt: List[int]) -> Optional[RepeatStop]:
     if not cli_args.stop_repeated_text:
         return None
+    markers = (tokenizer.tool_call_start, tokenizer.tool_call_end)
+    if tokenizer.has_tool_calling and markers != ("<tool_call>", "</tool_call>"):
+        # Other formats put several calls between their markers or have no
+        # closing marker, so a cut could drop a complete call.
+        logging.warning(
+            "--stop-repeated-text is off for this request: it only knows tool "
+            "calls written as <tool_call>...</tool_call>"
+        )
+        return None
+    # An earlier turn may hold a call that was never closed.
+    turn = len(prompt)
+    while turn > 0 and prompt[turn - 1] not in tokenizer.eos_token_ids:
+        turn -= 1
     return RepeatStop(
-        prompt,
+        prompt[turn:],
         tokenizer.tool_call_start_tokens or (),
         tokenizer.tool_call_end_tokens or (),
     )
@@ -88,11 +101,11 @@ def _apply_repeat_stop(
     repeat_stop: Optional[RepeatStop], token: int, finish_reason: Optional[str]
 ) -> Tuple[Optional[str], Optional[int]]:
     """Return the finish reason, and how many tokens to keep if the reply is cut."""
-    if repeat_stop is None or finish_reason is not None:
+    if repeat_stop is None or finish_reason == "stop":
         return finish_reason, None
     keep = repeat_stop.add(token)
     if keep is None:
-        return None, None
+        return finish_reason, None
     logging.info(
         f"Cut a repeating reply: {SPAN} tokens written {TIMES} times, "
         f"{repeat_stop.written} tokens written, {keep} kept"

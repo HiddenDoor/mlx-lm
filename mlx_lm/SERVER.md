@@ -54,13 +54,18 @@ token position at which quantization starts (default `5000`).
 
 Now and then a model repeats itself until it reaches `max_tokens`. With
 `--stop-repeated-text` the server ends such a reply once it has written the same
-100 tokens five times, and drops the copies. It keeps the first copy of every
-tool call. The finish reason is the usual `stop` or `tool_calls`, and the server
+100 tokens five times, and drops what follows the first copy. It keeps every
+tool call that is new, along with anything written before the last of them. The finish reason is the usual `stop` or `tool_calls`, and the server
 logs one line for each reply it cuts. This is off by default.
 
 > [!NOTE]
 > The copies have already been written when the server notices them. So with this
 > option a streamed reply is sent all at once, when it is complete.
+
+> [!NOTE]
+> For models with tool calls, this works only if each call is written as
+> `<tool_call>...</tool_call>`. For other formats the server logs a warning and
+> leaves the reply alone.
 
 You can make a request to the model by running:
 

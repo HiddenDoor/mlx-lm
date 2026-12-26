@@ -13,12 +13,13 @@ class RepeatStop:
     Give it each token as it is written. Once the same ``SPAN`` tokens have been
     written ``TIMES`` times, it answers with how many of the reply's tokens to
     keep: up to where the second copy starts, or later, to the end of the last
-    tool call that hadn't been written before. So no tool call is lost, only
-    copies, and half a call is never left behind.
+    tool call that hadn't been written before. So no tool call is lost, and half
+    a call is never left behind. Copies written before that last new call stay.
 
-    ``call_open`` and ``call_close`` are the tokens that mark a tool call, empty
-    for a tokenizer without tool calls. If the prompt ends inside a tool call,
-    the reply starts there too, and a cut in that call keeps nothing.
+    ``call_open`` and ``call_close`` are the tokens that mark one tool call,
+    empty for a tokenizer without tool calls. ``prompt`` is the start of the
+    reply's own turn. If it ends inside a tool call, the reply starts there too,
+    and a cut in that call keeps nothing.
     """
 
     def __init__(
@@ -43,8 +44,10 @@ class RepeatStop:
     def add(self, token: int) -> Optional[int]:
         self.tokens.append(token)
         if self.call_close and self.tokens[-len(self.call_close) :] == self.call_close:
-            call = tuple(self.tokens[max(_rfind(self.tokens, self.call_open), 0) :])
-            if call not in self._calls:
+            opened = _rfind(self.tokens, self.call_open)
+            closed = _rfind(self.tokens[:-1], self.call_close)
+            call = tuple(self.tokens[opened:])
+            if opened > closed and call not in self._calls:
                 self._calls.add(call)
                 self._new_call_end = len(self.tokens)
         start = len(self.tokens) - SPAN
