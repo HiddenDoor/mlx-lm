@@ -50,6 +50,18 @@ token position at which quantization starts (default `5000`).
 > A quantized KV cache does not support batching. The server processes requests
 > one at a time when you set `--kv-bits`.
 
+### Replies That Repeat Themselves
+
+Now and then a model repeats itself until it reaches `max_tokens`. With
+`--stop-repeated-text` the server ends such a reply once it has written the same
+100 tokens five times, and drops the copies. It keeps the first copy of every
+tool call. The finish reason is the usual `stop` or `tool_calls`, and the server
+logs one line for each reply it cuts. This is off by default.
+
+> [!NOTE]
+> The copies have already been written when the server notices them. So with this
+> option a streamed reply is sent all at once, when it is complete.
+
 You can make a request to the model by running:
 
 ```shell

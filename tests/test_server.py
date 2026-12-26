@@ -15,6 +15,7 @@ import requests
 
 from mlx_lm.generate import TextStateMachine
 from mlx_lm.models.cache import KVCache, QuantizedKVCache
+from mlx_lm.repeat_stop import SPAN, TIMES, RepeatStop
 from mlx_lm.server import (
     APIHandler,
     GenerationContext,
@@ -23,7 +24,9 @@ from mlx_lm.server import (
     ResponseGenerator,
     SamplingArguments,
     ToolCallFormatter,
+    _apply_repeat_stop,
     _apply_stop_words,
+    _cut_reply,
     _make_sampler,
 )
 from mlx_lm.tool_parsers import json_tools, pythonic
@@ -31,7 +34,13 @@ from mlx_lm.utils import load
 
 
 class DummyModelProvider:
-    def __init__(self, with_draft=False, kv_bits=None, quantized_kv_start=0):
+    def __init__(
+        self,
+        with_draft=False,
+        kv_bits=None,
+        quantized_kv_start=0,
+        stop_repeated_text=False,
+    ):
         HF_MODEL_PATH = "mlx-community/Qwen1.5-0.5B-Chat-4bit"
         self.model, self.tokenizer = load(HF_MODEL_PATH)
         self.processor = None
@@ -68,6 +77,7 @@ class DummyModelProvider:
                 "kv_bits": kv_bits,
                 "kv_group_size": 64,
                 "quantized_kv_start": quantized_kv_start,
+                "stop_repeated_text": stop_repeated_text,
             },
         )
 
@@ -229,6 +239,37 @@ class TestApplyStopWords(unittest.TestCase):
                 _apply_stop_words(reader, text, finish_reason=finish_reason),
                 expected,
             )
+
+
+class TestCutReply(unittest.TestCase):
+    def test_a_cut_keeps_text_held_for_a_stop_word(self):
+        # "b" was held back as the possible start of a stop word.
+        replies = [
+            Response("a", 1, 0.0, None, (), "a"),
+            Response("", 2, 0.0, None, (), "b"),
+            Response("bc", 3, 0.0, "stop", (), "c", keep=2),
+        ]
+        cut = list(_cut_reply(iter(replies)))
+        self.assertEqual([r.text for r in cut], ["a", "b"])
+        self.assertEqual([r.finish_reason for r in cut], [None, "stop"])
+
+    def test_other_replies_pass_unchanged(self):
+        replies = [
+            Response("a", 1, 0.0, None, (), "a"),
+            Response("", 2, 0.0, "length", (), "b"),
+        ]
+        self.assertEqual(list(_cut_reply(iter(replies))), replies)
+
+    def test_each_cut_logs_one_line_without_text(self):
+        rule = RepeatStop([])
+        with self.assertLogs(level="INFO") as logs:
+            for token in list(range(SPAN)) * TIMES:
+                finish_reason, keep = _apply_repeat_stop(rule, token, None)
+                if finish_reason:
+                    break
+        self.assertEqual((finish_reason, keep), ("stop", SPAN))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(f"{SPAN * TIMES} tokens written, {SPAN} kept", logs.output[0])
 
 
 class TestHandleCompletion(unittest.TestCase):
@@ -498,6 +539,80 @@ class TestServer(unittest.TestCase):
         response = requests.get(url)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json(), {"status": "unavailable"})
+
+
+class TestStopRepeatedText(unittest.TestCase):
+    """A server whose model is made to write one token over and over."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.provider = DummyModelProvider(stop_repeated_text=True)
+        cls.response_generator = ResponseGenerator(cls.provider, LRUPromptCache())
+        cls.httpd = http.server.ThreadingHTTPServer(
+            ("localhost", 0),
+            lambda *args, **kwargs: APIHandler(cls.response_generator, *args, **kwargs),
+        )
+        cls.url = f"http://localhost:{cls.httpd.server_port}/v1/completions"
+        cls.server_thread = threading.Thread(target=cls.httpd.serve_forever)
+        cls.server_thread.daemon = True
+        cls.server_thread.start()
+        cls.token = cls.provider.tokenizer.encode(" again")[0]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.server_thread.join()
+        cls.response_generator.stop_and_join()
+
+    def body(self, **extra):
+        return {
+            "prompt": "Say it",
+            "max_tokens": 150,
+            "temperature": 0.0,
+            "logit_bias": {str(self.token): 1000.0},
+            **extra,
+        }
+
+    def test_the_copies_are_dropped(self):
+        # A seed is served outside the batch.
+        for extra in ({}, {"seed": 1}):
+            with self.subTest(**extra):
+                found = requests.post(
+                    self.url, json=self.body(logprobs=True, **extra)
+                ).json()
+                choice = found["choices"][0]
+                self.assertEqual(choice["finish_reason"], "stop")
+                self.assertEqual(choice["text"], "again")
+                self.assertEqual(found["usage"]["completion_tokens"], 1)
+                self.assertEqual(len(choice["logprobs"]["content"]), 1)
+
+    def test_a_streamed_reply_never_sends_the_copies(self):
+        response = requests.post(self.url, json=self.body(stream=True), stream=True)
+        sent = [
+            json.loads(line[len(b"data: ") :])["choices"][0]["text"]
+            for line in response.iter_lines()
+            if line.startswith(b"data: {")
+        ]
+        self.assertEqual("".join(sent), "again")
+
+    def test_off_by_default(self):
+        self.provider.cli_args.stop_repeated_text = False
+        try:
+            found = requests.post(self.url, json=self.body()).json()
+        finally:
+            self.provider.cli_args.stop_repeated_text = True
+        self.assertEqual(found["choices"][0]["finish_reason"], "length")
+        self.assertEqual(found["usage"]["completion_tokens"], 150)
+
+    def test_the_next_request_reuses_the_cut_replys_cache(self):
+        prompt = "A prompt no other test here has sent, so it isn't cached yet"
+        requests.post(self.url, json=self.body(prompt=prompt))
+        again = requests.post(
+            self.url, json=self.body(prompt=prompt + " again and more")
+        ).json()
+        cached = again["usage"]["prompt_tokens_details"]["cached_tokens"]
+        self.assertGreaterEqual(cached, len(self.provider.tokenizer.encode(prompt)) - 1)
 
 
 class TestServerWithDraftModel(unittest.TestCase):
