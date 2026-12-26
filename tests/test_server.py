@@ -242,60 +242,74 @@ class TestApplyStopWords(unittest.TestCase):
             )
 
 
+class LateDetokenizer:
+    """Gives a token's text with the next token, as real ones do for a space."""
+
+    def __init__(self):
+        self.held, self.last_segment = "", ""
+
+    def add_token(self, token):
+        self.last_segment, self.held = self.held, chr(token)
+
+    def finalize(self):
+        self.last_segment += self.held
+
+
 class TestCutReply(unittest.TestCase):
-    def test_a_cut_keeps_text_held_for_a_stop_word(self):
-        # "b" was held back as the possible start of a stop word.
-        replies = [
-            Response("a", 1, 0.0, None, (), "a"),
-            Response("", 2, 0.0, None, (), "b"),
-            Response("bc", 3, 0.0, "stop", (), "c", keep=2),
-        ]
-        cut = list(_cut_reply(iter(replies)))
-        self.assertEqual([r.text for r in cut], ["a", "b"])
-        self.assertEqual([r.finish_reason for r in cut], [None, "stop"])
-
-    def test_other_replies_pass_unchanged(self):
-        replies = [
-            Response("a", 1, 0.0, None, (), "a"),
-            Response("", 2, 0.0, "length", (), "b"),
-        ]
-        self.assertEqual(list(_cut_reply(iter(replies))), replies)
-
-    def test_each_cut_logs_one_line_without_text(self):
-        rule = RepeatStop([])
+    def test_a_cut_reply_has_the_text_of_its_kept_tokens(self):
+        passage = [ord("a") + i % 26 + 26 * (i // 26) for i in range(SPAN)]
+        detokenizer, rule = LateDetokenizer(), RepeatStop()
+        written = []
         with self.assertLogs(level="INFO") as logs:
-            for token in list(range(SPAN)) * TIMES:
-                finish_reason, keep = _apply_repeat_stop(rule, token, None)
-                if finish_reason:
-                    break
-        self.assertEqual((finish_reason, keep), ("stop", SPAN))
+            for token in passage * TIMES:
+                detokenizer.add_token(token)
+                segment = detokenizer.last_segment
+                finish_reason, kept = _apply_repeat_stop(
+                    rule,
+                    token,
+                    segment,
+                    None,
+                    SimpleNamespace(detokenizer=LateDetokenizer()),
+                )
+                written.append(Response(segment, token, 0.0, finish_reason, (), kept))
+        cut = list(_cut_reply(iter(written)))
+        self.assertEqual([r.token for r in cut], passage)
+        self.assertEqual("".join(r.text for r in cut), "".join(map(chr, passage)))
+        self.assertEqual({r.finish_reason for r in cut[:-1]}, {None})
+        self.assertEqual(cut[-1].finish_reason, "stop")
+        # One line, with the counts and none of the text.
         self.assertEqual(len(logs.output), 1)
         self.assertIn(f"{SPAN * TIMES} tokens written, {SPAN} kept", logs.output[0])
 
+    def test_other_replies_pass_unchanged(self):
+        replies = [Response("a", 1, 0.0, None, ()), Response("", 2, 0.0, "length", ())]
+        self.assertEqual(list(_cut_reply(iter(replies))), replies)
+
 
 class TestMakeRepeatStop(unittest.TestCase):
-    OPEN, CLOSE, EOS = 1, 2, 3
+    EOS = 3
 
     def make(self, prompt, start="<tool_call>", end="</tool_call>"):
+        words = {1: start, self.EOS: "<end>"}
         tokenizer = SimpleNamespace(
             has_tool_calling=True,
             tool_call_start=start,
             tool_call_end=end,
-            tool_call_start_tokens=(self.OPEN,),
-            tool_call_end_tokens=(self.CLOSE,),
             eos_token_ids={self.EOS},
+            decode=lambda tokens: "".join(words.get(t, "x") for t in tokens),
         )
         args = SimpleNamespace(stop_repeated_text=True)
         return _make_repeat_stop(args, tokenizer, prompt)
 
     def test_an_unclosed_call_in_an_earlier_turn_is_not_the_replys(self):
-        rule = self.make([self.OPEN, 7, 8, self.EOS, 9])
-        kept = [rule.add(t) for t in list(range(10, 10 + SPAN)) * TIMES]
-        self.assertEqual(kept[-1], SPAN)
-        # A call opened in the reply's own turn is.
-        rule = self.make([self.EOS, 9, self.OPEN, 7])
-        kept = [rule.add(t) for t in list(range(10, 10 + SPAN)) * TIMES]
-        self.assertEqual(kept[-1], 0)
+        for prompt, expected in (
+            ([1, 7, 8, self.EOS, 9], SPAN),
+            ([self.EOS, 9, 1, 7], 0),
+        ):
+            with self.subTest(prompt=prompt):
+                rule = self.make(prompt)
+                kept = [rule.add(t, "x") for t in list(range(SPAN)) * TIMES]
+                self.assertEqual(kept[-1], expected)
 
     def test_other_tool_call_formats_are_left_alone(self):
         with self.assertLogs(level="WARNING"):
@@ -635,6 +649,13 @@ class TestStopRepeatedText(unittest.TestCase):
             if line.startswith(b"data: {")
         ]
         self.assertEqual("".join(sent), "again")
+
+    def test_a_reply_that_cannot_be_cut_is_not_held(self):
+        with mock.patch("mlx_lm.server._make_repeat_stop", return_value=None):
+            body = self.body(stream=True, max_tokens=5)
+            response = requests.post(self.url, json=body, stream=True)
+            chunks = [x for x in response.iter_lines() if b'"text": " again"' in x]
+        self.assertGreater(len(chunks), 1)
 
     def test_off_by_default(self):
         self.provider.cli_args.stop_repeated_text = False
