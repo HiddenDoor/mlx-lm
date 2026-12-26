@@ -15,6 +15,7 @@ import requests
 
 from mlx_lm.generate import TextStateMachine
 from mlx_lm.models.cache import KVCache, QuantizedKVCache
+from mlx_lm.repeat_stop import SPAN, TIMES, RepeatStop
 from mlx_lm.server import (
     APIHandler,
     GenerationContext,
@@ -23,7 +24,10 @@ from mlx_lm.server import (
     ResponseGenerator,
     SamplingArguments,
     ToolCallFormatter,
+    _apply_repeat_stop,
     _apply_stop_words,
+    _cut_reply,
+    _make_repeat_stop,
     _make_sampler,
 )
 from mlx_lm.tool_parsers import json_tools, pythonic
@@ -31,7 +35,13 @@ from mlx_lm.utils import load
 
 
 class DummyModelProvider:
-    def __init__(self, with_draft=False, kv_bits=None, quantized_kv_start=0):
+    def __init__(
+        self,
+        with_draft=False,
+        kv_bits=None,
+        quantized_kv_start=0,
+        stop_repeated_text=False,
+    ):
         HF_MODEL_PATH = "mlx-community/Qwen1.5-0.5B-Chat-4bit"
         self.model, self.tokenizer = load(HF_MODEL_PATH)
         self.processor = None
@@ -68,6 +78,7 @@ class DummyModelProvider:
                 "kv_bits": kv_bits,
                 "kv_group_size": 64,
                 "quantized_kv_start": quantized_kv_start,
+                "stop_repeated_text": stop_repeated_text,
             },
         )
 
@@ -229,6 +240,99 @@ class TestApplyStopWords(unittest.TestCase):
                 _apply_stop_words(reader, text, finish_reason=finish_reason),
                 expected,
             )
+
+
+class LateDetokenizer:
+    """Gives a token's text with the next token, as real ones do for a space."""
+
+    def __init__(self):
+        self.held, self.last_segment = "", ""
+
+    def add_token(self, token):
+        self.last_segment, self.held = self.held, chr(token)
+
+    def finalize(self):
+        self.last_segment += self.held
+
+
+class TestCutReply(unittest.TestCase):
+    def test_a_cut_reply_has_the_text_of_its_kept_tokens(self):
+        passage = [ord("a") + i % 26 + 26 * (i // 26) for i in range(SPAN)]
+        detokenizer, rule = LateDetokenizer(), RepeatStop()
+        written = []
+        with self.assertLogs(level="INFO") as logs:
+            for token in passage * TIMES:
+                detokenizer.add_token(token)
+                segment = detokenizer.last_segment
+                finish_reason, kept = _apply_repeat_stop(
+                    rule,
+                    token,
+                    segment,
+                    None,
+                    SimpleNamespace(detokenizer=LateDetokenizer()),
+                    [],
+                )
+                written.append(Response(segment, token, 0.0, finish_reason, (), kept))
+        cut = list(_cut_reply(iter(written)))
+        self.assertEqual([r.token for r in cut], passage)
+        self.assertEqual("".join(r.text for r in cut), "".join(map(chr, passage)))
+        self.assertEqual({r.finish_reason for r in cut[:-1]}, {None})
+        self.assertEqual(cut[-1].finish_reason, "stop")
+        # One line, with the counts and none of the text.
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(f"{SPAN * TIMES} tokens written, {SPAN} kept", logs.output[0])
+
+    def test_a_cut_reply_shows_no_stop_word_and_no_broken_character(self):
+        # The passage ends in text held until the reply is cut.
+        for last, stop_words in (("!", ["!"]), ("\ufffd", [])):
+            with self.subTest(last=last):
+                passage = [*range(1000, 1000 + SPAN - 1), ord(last)]
+                rule = RepeatStop()
+                for token in passage * TIMES:
+                    _, kept = _apply_repeat_stop(
+                        rule,
+                        token,
+                        "",
+                        None,
+                        SimpleNamespace(detokenizer=LateDetokenizer()),
+                        stop_words,
+                    )
+                self.assertEqual(len(kept), SPAN)
+                self.assertEqual("".join(kept), "".join(map(chr, passage[:-1])))
+
+    def test_other_replies_pass_unchanged(self):
+        replies = [Response("a", 1, 0.0, None, ()), Response("", 2, 0.0, "length", ())]
+        self.assertEqual(list(_cut_reply(iter(replies))), replies)
+
+
+class TestMakeRepeatStop(unittest.TestCase):
+    EOS = 3
+
+    def make(self, prompt, start="<tool_call>", end="</tool_call>"):
+        words = {1: start, self.EOS: "<end>"}
+        tokenizer = SimpleNamespace(
+            has_tool_calling=True,
+            tool_call_start=start,
+            tool_call_end=end,
+            eos_token_ids={self.EOS},
+            decode=lambda tokens: "".join(words.get(t, "x") for t in tokens),
+        )
+        args = SimpleNamespace(stop_repeated_text=True)
+        return _make_repeat_stop(args, tokenizer, prompt)
+
+    def test_an_unclosed_call_in_an_earlier_turn_is_not_the_replys(self):
+        for prompt, expected in (
+            ([1, 7, 8, self.EOS, 9], SPAN),
+            ([self.EOS, 9, 1, 7], 0),
+        ):
+            with self.subTest(prompt=prompt):
+                rule = self.make(prompt)
+                kept = [rule.add(t, "x") for t in list(range(SPAN)) * TIMES]
+                self.assertEqual(kept[-1], expected)
+
+    def test_other_tool_call_formats_are_left_alone(self):
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(self.make([], "[TOOL_CALLS]", ""))
 
 
 class TestHandleCompletion(unittest.TestCase):
@@ -498,6 +602,97 @@ class TestServer(unittest.TestCase):
         response = requests.get(url)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json(), {"status": "unavailable"})
+
+
+class TestStopRepeatedText(unittest.TestCase):
+    """A server whose model is made to write one token over and over."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.provider = DummyModelProvider(stop_repeated_text=True)
+        cls.response_generator = ResponseGenerator(cls.provider, LRUPromptCache())
+        cls.httpd = http.server.ThreadingHTTPServer(
+            ("localhost", 0),
+            lambda *args, **kwargs: APIHandler(cls.response_generator, *args, **kwargs),
+        )
+        cls.url = f"http://localhost:{cls.httpd.server_port}/v1/completions"
+        cls.server_thread = threading.Thread(target=cls.httpd.serve_forever)
+        cls.server_thread.daemon = True
+        cls.server_thread.start()
+        cls.token = cls.provider.tokenizer.encode(" again")[0]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.server_thread.join()
+        cls.response_generator.stop_and_join()
+
+    def body(self, **extra):
+        return {
+            "prompt": "Say it",
+            "max_tokens": 150,
+            "temperature": 0.0,
+            "logit_bias": {str(self.token): 1000.0},
+            **extra,
+        }
+
+    def test_the_copies_are_dropped(self):
+        # A seed is served outside the batch.
+        for extra in ({}, {"seed": 1}):
+            with self.subTest(**extra):
+                found = requests.post(
+                    self.url, json=self.body(logprobs=True, **extra)
+                ).json()
+                choice = found["choices"][0]
+                self.assertEqual(choice["finish_reason"], "stop")
+                self.assertEqual(choice["text"], "again")
+                self.assertEqual(found["usage"]["completion_tokens"], 1)
+                self.assertEqual(len(choice["logprobs"]["content"]), 1)
+
+    def test_the_last_token_before_the_limit_counts(self):
+        limit = SPAN + TIMES - 1  # the fifth copy is complete at this token
+        for extra in ({}, {"seed": 1}):
+            with self.subTest(**extra):
+                found = requests.post(
+                    self.url, json=self.body(**{**extra, "max_tokens": limit})
+                ).json()
+                self.assertEqual(found["choices"][0]["finish_reason"], "stop")
+                self.assertEqual(found["usage"]["completion_tokens"], 1)
+
+    def test_a_streamed_reply_never_sends_the_copies(self):
+        response = requests.post(self.url, json=self.body(stream=True), stream=True)
+        sent = [
+            json.loads(line[len(b"data: ") :])["choices"][0]["text"]
+            for line in response.iter_lines()
+            if line.startswith(b"data: {")
+        ]
+        self.assertEqual("".join(sent), "again")
+
+    def test_a_reply_that_cannot_be_cut_is_not_held(self):
+        with mock.patch("mlx_lm.server._make_repeat_stop", return_value=None):
+            body = self.body(stream=True, max_tokens=5)
+            response = requests.post(self.url, json=body, stream=True)
+            chunks = [x for x in response.iter_lines() if b'"text": " again"' in x]
+        self.assertGreater(len(chunks), 1)
+
+    def test_off_by_default(self):
+        self.provider.cli_args.stop_repeated_text = False
+        try:
+            found = requests.post(self.url, json=self.body()).json()
+        finally:
+            self.provider.cli_args.stop_repeated_text = True
+        self.assertEqual(found["choices"][0]["finish_reason"], "length")
+        self.assertEqual(found["usage"]["completion_tokens"], 150)
+
+    def test_the_next_request_reuses_the_cut_replys_cache(self):
+        prompt = "A prompt no other test here has sent, so it isn't cached yet"
+        requests.post(self.url, json=self.body(prompt=prompt))
+        again = requests.post(
+            self.url, json=self.body(prompt=prompt + " again and more")
+        ).json()
+        cached = again["usage"]["prompt_tokens_details"]["cached_tokens"]
+        self.assertGreaterEqual(cached, len(self.provider.tokenizer.encode(prompt)) - 1)
 
 
 class TestServerWithDraftModel(unittest.TestCase):

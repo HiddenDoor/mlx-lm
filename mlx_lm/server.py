@@ -13,7 +13,7 @@ import socket
 import time
 import uuid
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty as QueueEmpty
@@ -46,6 +46,7 @@ from .generate import (
 )
 from .models.cache import LRUPromptCache, make_prompt_cache
 from .processors import load_processor
+from .repeat_stop import SPAN, TIMES, RepeatStop
 from .sample_utils import make_logits_processors, make_sampler
 from .utils import (
     _parse_size,
@@ -71,6 +72,66 @@ def _apply_stop_words(
     if reader.stopped:
         finish_reason = "stop"
     return delta.content, finish_reason
+
+
+def _make_repeat_stop(cli_args, tokenizer, prompt: List[int]) -> Optional[RepeatStop]:
+    if not cli_args.stop_repeated_text:
+        return None
+    if not tokenizer.has_tool_calling:
+        return RepeatStop()
+    markers = (tokenizer.tool_call_start, tokenizer.tool_call_end)
+    if markers != ("<tool_call>", "</tool_call>"):
+        # Other formats put several calls between their markers or have no
+        # closing marker, so a cut could drop a complete call.
+        logging.warning(
+            "--stop-repeated-text is off for this request: it only knows tool "
+            "calls written as <tool_call>...</tool_call>"
+        )
+        return None
+    # An earlier turn may hold a call that was never closed.
+    turn = len(prompt)
+    while turn > 0 and prompt[turn - 1] not in tokenizer.eos_token_ids:
+        turn -= 1
+    return RepeatStop(*markers, tokenizer.decode(prompt[turn:]))
+
+
+def _apply_repeat_stop(
+    repeat_stop: Optional[RepeatStop],
+    token: int,
+    segment: str,
+    finish_reason: Optional[str],
+    tokenizer,
+    stop_words: List[str],
+) -> Tuple[Optional[str], Optional[List[str]]]:
+    """Return the finish reason, and if the reply is cut, the text of each token to
+    keep."""
+    if repeat_stop is None or finish_reason == "stop":
+        return finish_reason, None
+    keep = repeat_stop.add(token, segment)
+    if keep is None:
+        return finish_reason, None
+    logging.info(
+        f"Cut a repeating reply: {SPAN} tokens written {TIMES} times, "
+        f"{len(repeat_stop.tokens)} tokens written, {keep} kept"
+    )
+    # A detokenizer can hold text until a later token, so detokenize again: here
+    # the last kept token is the last one.
+    detokenizer = tokenizer.detokenizer
+    stop_reader = TextStateMachine.from_stop_words(stop_words).reader()
+    kept = []
+    for i, t in enumerate(repeat_stop.tokens[:keep], 1):
+        detokenizer.add_token(t)
+        if i == keep:
+            detokenizer.finalize()
+        text = detokenizer.last_segment
+        if i == keep:
+            # The cut can fall inside a character.
+            text = text.rstrip("\ufffd")
+        text, _ = _apply_stop_words(
+            stop_reader, text, finish_reason="stop" if i == keep else None
+        )
+        kept.append(text)
+    return "stop", kept
 
 
 class ToolCallFormatter:
@@ -326,6 +387,9 @@ class GenerationContext:
     prompt: List[int]
     prompt_cache_count: int = -1
 
+    # Whether the reply may still be cut, so none of it can be sent yet.
+    may_be_cut: bool = False
+
     _should_stop: bool = False
 
     def stop(self):
@@ -339,6 +403,24 @@ class Response:
     logprob: float
     finish_reason: Optional[str]
     top_tokens: Tuple[Dict[str, Any]]
+    # On the last token of a reply that is cut: the text of each token to keep.
+    kept: Optional[List[str]] = None
+
+
+def _cut_reply(responses: Iterator[Response]) -> Iterator[Response]:
+    """Hold a reply until it is complete, then pass on the part to keep.
+
+    What is cut was written before the repeats were noticed, so none of the
+    reply can be sent earlier.
+    """
+    held = list(responses)
+    kept = held[-1].kept if held else None
+    if kept is None:
+        yield from held
+        return
+    for i, (r, text) in enumerate(zip(held, kept), 1):
+        finish_reason = "stop" if i == len(kept) else None
+        yield replace(r, text=text, finish_reason=finish_reason, kept=None)
 
 
 class TimeBudget:
@@ -834,6 +916,9 @@ class ResponseGenerator:
 
                     stop_sm = TextStateMachine.from_stop_words(args.stop_words)
                     text_sm = TextStateMachine.from_tokenizer(current_tokenizer)
+                    repeat_stop = _make_repeat_stop(
+                        self.cli_args, current_tokenizer, prompt
+                    )
 
                     self._log_cache_stats()
                     cache, rest = self.prompt_cache.fetch_nearest_cache(
@@ -857,6 +942,7 @@ class ResponseGenerator:
                         initial_state=initial_state,
                         prompt=prompt,
                         prompt_cache_count=prompt_cache_count,
+                        may_be_cut=repeat_stop is not None,
                     )
                     rqueue.put(ctx)
 
@@ -873,6 +959,8 @@ class ResponseGenerator:
                         "rqueue": rqueue,
                         "detokenizer": current_tokenizer.detokenizer,
                         "stop_reader": stop_sm.reader(),
+                        "repeat_stop": repeat_stop,
+                        "stop_words": args.stop_words,
                         "segment_types": segment_types[::-1],
                         "top_logprobs": args.top_logprobs,
                     }
@@ -981,8 +1069,17 @@ class ResponseGenerator:
                         else:
                             result["detokenizer"].add_token(r.token)
                             text = result["detokenizer"].last_segment
+                        segment = text
                         text, finish_reason = _apply_stop_words(
                             result["stop_reader"], text, finish_reason=r.finish_reason
+                        )
+                        finish_reason, kept = _apply_repeat_stop(
+                            result["repeat_stop"],
+                            r.token,
+                            segment,
+                            finish_reason,
+                            current_tokenizer,
+                            result["stop_words"],
                         )
 
                         result["rqueue"].put(
@@ -996,6 +1093,7 @@ class ResponseGenerator:
                                     result["top_logprobs"],
                                     current_tokenizer,
                                 ),
+                                kept,
                             )
                         )
 
@@ -1061,6 +1159,7 @@ class ResponseGenerator:
             )
             stop_sm = TextStateMachine.from_stop_words(args.stop_words)
             text_sm = TextStateMachine.from_tokenizer(tokenizer)
+            repeat_stop = _make_repeat_stop(self.cli_args, tokenizer, prompt)
 
             # Start the generation context
             ctx = GenerationContext(
@@ -1070,6 +1169,7 @@ class ResponseGenerator:
                 text_sm=text_sm,
                 initial_state=initial_state,
                 prompt=prompt,
+                may_be_cut=repeat_stop is not None,
             )
             rqueue.put(ctx)
 
@@ -1128,6 +1228,14 @@ class ResponseGenerator:
                 text, finish_reason = _apply_stop_words(
                     stop_reader, gen.text, finish_reason=gen.finish_reason
                 )
+                finish_reason, kept = _apply_repeat_stop(
+                    repeat_stop,
+                    gen.token,
+                    gen.text,
+                    finish_reason,
+                    tokenizer,
+                    args.stop_words,
+                )
 
                 rqueue.put(
                     Response(
@@ -1138,6 +1246,7 @@ class ResponseGenerator:
                         _format_top_logprobs(
                             gen.logprobs, args.top_logprobs, tokenizer
                         ),
+                        kept,
                     )
                 )
                 cache_key.append(gen.token)
@@ -1198,6 +1307,8 @@ class ResponseGenerator:
         if isinstance(ctx, Exception):
             raise ctx
 
+        if ctx.may_be_cut:
+            return ctx, _cut_reply(_inner())
         return ctx, _inner()
 
     @property
@@ -2038,6 +2149,13 @@ def main():
         "--prompt-cache-bytes",
         type=_parse_size,
         help="Maximum size in bytes of the KV caches",
+    )
+    parser.add_argument(
+        "--stop-repeated-text",
+        action="store_true",
+        help=f"End a reply once it has written the same {SPAN} tokens {TIMES} "
+        "times, and drop the copies. A streamed reply is then sent only when it "
+        "is complete. Default: off",
     )
     parser.add_argument(
         "--kv-bits",
