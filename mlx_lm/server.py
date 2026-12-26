@@ -101,6 +101,7 @@ def _apply_repeat_stop(
     segment: str,
     finish_reason: Optional[str],
     tokenizer,
+    stop_words: List[str],
 ) -> Tuple[Optional[str], Optional[List[str]]]:
     """Return the finish reason, and if the reply is cut, the text of each token to
     keep."""
@@ -116,12 +117,20 @@ def _apply_repeat_stop(
     # A detokenizer can hold text until a later token, so detokenize again: here
     # the last kept token is the last one.
     detokenizer = tokenizer.detokenizer
+    stop_reader = TextStateMachine.from_stop_words(stop_words).reader()
     kept = []
     for i, t in enumerate(repeat_stop.tokens[:keep], 1):
         detokenizer.add_token(t)
         if i == keep:
             detokenizer.finalize()
-        kept.append(detokenizer.last_segment)
+        text = detokenizer.last_segment
+        if i == keep:
+            # The cut can fall inside a character.
+            text = text.rstrip("\ufffd")
+        text, _ = _apply_stop_words(
+            stop_reader, text, finish_reason="stop" if i == keep else None
+        )
+        kept.append(text)
     return "stop", kept
 
 
@@ -951,6 +960,7 @@ class ResponseGenerator:
                         "detokenizer": current_tokenizer.detokenizer,
                         "stop_reader": stop_sm.reader(),
                         "repeat_stop": repeat_stop,
+                        "stop_words": args.stop_words,
                         "segment_types": segment_types[::-1],
                         "top_logprobs": args.top_logprobs,
                     }
@@ -1069,6 +1079,7 @@ class ResponseGenerator:
                             segment,
                             finish_reason,
                             current_tokenizer,
+                            result["stop_words"],
                         )
 
                         result["rqueue"].put(
@@ -1218,7 +1229,12 @@ class ResponseGenerator:
                     stop_reader, gen.text, finish_reason=gen.finish_reason
                 )
                 finish_reason, kept = _apply_repeat_stop(
-                    repeat_stop, gen.token, gen.text, finish_reason, tokenizer
+                    repeat_stop,
+                    gen.token,
+                    gen.text,
+                    finish_reason,
+                    tokenizer,
+                    args.stop_words,
                 )
 
                 rqueue.put(

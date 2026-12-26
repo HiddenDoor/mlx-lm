@@ -270,6 +270,7 @@ class TestCutReply(unittest.TestCase):
                     segment,
                     None,
                     SimpleNamespace(detokenizer=LateDetokenizer()),
+                    [],
                 )
                 written.append(Response(segment, token, 0.0, finish_reason, (), kept))
         cut = list(_cut_reply(iter(written)))
@@ -280,6 +281,24 @@ class TestCutReply(unittest.TestCase):
         # One line, with the counts and none of the text.
         self.assertEqual(len(logs.output), 1)
         self.assertIn(f"{SPAN * TIMES} tokens written, {SPAN} kept", logs.output[0])
+
+    def test_a_cut_reply_shows_no_stop_word_and_no_broken_character(self):
+        # The passage ends in text held until the reply is cut.
+        for last, stop_words in (("!", ["!"]), ("\ufffd", [])):
+            with self.subTest(last=last):
+                passage = [*range(1000, 1000 + SPAN - 1), ord(last)]
+                rule = RepeatStop()
+                for token in passage * TIMES:
+                    _, kept = _apply_repeat_stop(
+                        rule,
+                        token,
+                        "",
+                        None,
+                        SimpleNamespace(detokenizer=LateDetokenizer()),
+                        stop_words,
+                    )
+                self.assertEqual(len(kept), SPAN)
+                self.assertEqual("".join(kept), "".join(map(chr, passage[:-1])))
 
     def test_other_replies_pass_unchanged(self):
         replies = [Response("a", 1, 0.0, None, ()), Response("", 2, 0.0, "length", ())]
